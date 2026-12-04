@@ -321,7 +321,10 @@ namespace ProfControl
             //Tools.trace(jsonString);
             API.MQTTCSend(clientId, $"profcontrol/{versionStr}/{manufacturer}/{serialNumber}/order", data, success =>
             {
-
+                if (success)
+                {
+                    Tools.trace($"AGV {agv.Name}，最后一个站点：{nodes.Last?["nodeId"]}，发送成功");
+                }
             }, MQTTnet.Protocol.MqttQualityOfServiceLevel.AtLeastOnce);
             taskId++;
         }
