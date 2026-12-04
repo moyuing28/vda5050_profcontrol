@@ -94,6 +94,7 @@ namespace ProfControl
 
             /// mqtt主题订阅
             MqttInit();
+            StartNavigationSending();
             //事件注册
             EventAdd();
             //BS端接口：清除故障下发 ROS
@@ -107,6 +108,7 @@ namespace ProfControl
 
         public void Kill()
         {
+            StopNavigationSending();
             ///事件注销
             EventKill();
         }
@@ -186,4 +188,4 @@ namespace ProfControl
         }
 
     }
-}  
+}

@@ -4,6 +4,85 @@ namespace ProfControl
 
     public partial class VDA5050 : IAppScript
     {
+        private readonly object navigationSendLock = new object();
+        private readonly Dictionary<string, NavigationOrder> latestNavigationOrders = new Dictionary<string, NavigationOrder>();
+        private System.Threading.Timer navigationSendTimer;
+        private bool navigationSendingEnabled;
+
+        private sealed class NavigationOrder
+        {
+            public string AgvName;
+            public string Topic;
+            public byte[] Data;
+            public string OrderId;
+            public string LastNodeId;
+            public int SuccessLogged;
+        }
+
+        private void StartNavigationSending()
+        {
+            lock (navigationSendLock)
+            {
+                if (navigationSendingEnabled)
+                    return;
+                navigationSendingEnabled = true;
+                navigationSendTimer = new System.Threading.Timer(ResendNavigationOrders, null, 1000, 1000);
+            }
+        }
+
+        private void StopNavigationSending()
+        {
+            lock (navigationSendLock)
+            {
+                navigationSendingEnabled = false;
+                navigationSendTimer?.Dispose();
+                navigationSendTimer = null;
+                latestNavigationOrders.Clear();
+            }
+        }
+
+        private void ResendNavigationOrders(object state)
+        {
+            // 上一轮尚未结束时跳过，避免定时回调堆积。
+            if (!Monitor.TryEnter(navigationSendLock))
+                return;
+            try
+            {
+                if (!navigationSendingEnabled)
+                    return;
+                foreach (var order in latestNavigationOrders.Values)
+                    SendNavigationOrder(order);
+            }
+            finally
+            {
+                Monitor.Exit(navigationSendLock);
+            }
+        }
+
+        // 调用方持锁，确保缓存替换后不会再提交旧报文。
+        private void SendNavigationOrder(NavigationOrder order)
+        {
+            try
+            {
+                API.MQTTCSend(clientId, order.Topic, order.Data, success =>
+                {
+                    if (success)
+                    {
+                        if (Interlocked.Exchange(ref order.SuccessLogged, 1) == 0)
+                            Tools.trace($"AGV {order.AgvName}，最后一个站点：{order.LastNodeId}，订单：{order.OrderId}，发送成功");
+                    }
+                    else
+                    {
+                        Tools.trace($"AGV {order.AgvName}，订单：{order.OrderId}，发送失败，将继续重发");
+                    }
+                }, MQTTnet.Protocol.MqttQualityOfServiceLevel.AtLeastOnce);
+            }
+            catch (Exception ex)
+            {
+                Tools.trace($"AGV {order.AgvName}，订单：{order.OrderId}，发送异常：{ex.Message}，将继续重发");
+            }
+        }
+
         public double ConvertCwToCcw180(double angleCw360)
         {
             // ① 映射到[0,360)
@@ -44,6 +123,16 @@ namespace ProfControl
 
         //得到可以导航的全部路径信息
         private void Agv_GetNewRoutesEvent(object sender, GetNewRoutesEventArgs e)
+        {
+            lock (navigationSendLock)
+            {
+                if (!navigationSendingEnabled)
+                    return;
+                BuildAndSendNavigationOrder(sender, e);
+            }
+        }
+
+        private void BuildAndSendNavigationOrder(object sender, GetNewRoutesEventArgs e)
         {
             Tools.trace("获取到新导航路径");
 
@@ -318,15 +407,17 @@ namespace ProfControl
             var jsonString = jobj.ToString();
             var data = Encoding.UTF8.GetBytes(jsonString);
             LogHelper.Log(string.Format("{0}---{1}", DateTime.Now.TimeOfDay.ToString(), jsonString), "order");
-            //Tools.trace(jsonString);
-            API.MQTTCSend(clientId, $"profcontrol/{versionStr}/{manufacturer}/{serialNumber}/order", data, success =>
+            var order = new NavigationOrder
             {
-                if (success)
-                {
-                    Tools.trace($"AGV {agv.Name}，最后一个站点：{nodes.Last?["nodeId"]}，发送成功");
-                }
-            }, MQTTnet.Protocol.MqttQualityOfServiceLevel.AtLeastOnce);
+                AgvName = agv.Name,
+                Topic = $"profcontrol/{versionStr}/{manufacturer}/{serialNumber}/order",
+                Data = data,
+                OrderId = jobj["orderId"]?.ToString(),
+                LastNodeId = nodes.Last?["nodeId"]?.ToString()
+            };
+            latestNavigationOrders[agv.Name] = order;
             taskId++;
+            SendNavigationOrder(order);
         }
 
 
